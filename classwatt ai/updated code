@@ -1,0 +1,149 @@
+#include <Wire.h>
+#include <Adafruit_INA219.h>
+#include <ld2410.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+const char* WIFI_SSID     = "HomeNetBase";
+const char* WIFI_PASSWORD = "Hom35@f3@123";
+const char* MQTT_BROKER   = "broker.hivemq.com";
+const int   MQTT_PORT     = 1883;
+
+#define SDA_PIN    3
+#define SCL_PIN    4
+#define LD2410_RX  5
+#define LD2410_TX  6
+#define RELAY_PIN  7
+
+const char* TOPIC_POWER     = "classwatt/power";
+const char* TOPIC_CURRENT   = "classwatt/current";
+const char* TOPIC_OCCUPANCY = "classwatt/occupancy";
+const char* TOPIC_ALERT     = "classwatt/alert";
+
+#define PUBLISH_INTERVAL_MS 3000
+
+Adafruit_INA219 ina219;
+ld2410 radar;
+WiFiClient espClient;
+PubSubClient mqtt(espClient);
+
+bool occupied = false;
+bool wasteLatched = false;
+unsigned long lastPublish = 0;
+
+void connectWiFi() {
+  Serial.print("Connecting to WiFi");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected! IP: " + WiFi.localIP().toString());
+}
+
+void connectMQTT() {
+  while (!mqtt.connected()) {
+    Serial.print("Connecting to MQTT...");
+    String clientId = "ClassWattAI-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+    if (mqtt.connect(clientId.c_str())) {
+      Serial.println("connected!");
+    } else {
+      Serial.print("failed (rc=");
+      Serial.print(mqtt.state());
+      Serial.println("). Retrying in 5s...");
+      delay(5000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n=== ClassWatt AI Starting ===");
+
+  // LOW = de-energized = NC closed = load ON at startup
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  if (!ina219.begin()) {
+    Serial.println("ERROR: INA219 not found!");
+    while (1) delay(10);
+  }
+  Serial.println("INA219 OK");
+
+  // Give LD2410 extra time to boot before talking to it
+  Serial.println("Waiting for LD2410 to boot...");
+  Serial1.begin(256000, SERIAL_8N1, LD2410_RX, LD2410_TX);
+  delay(2000);
+  if (radar.begin(Serial1, true)) {
+    Serial.println("LD2410 OK");
+  } else {
+    Serial.println("WARNING: LD2410 not responding — check wiring");
+  }
+
+  connectWiFi();
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  connectMQTT();
+
+  Serial.println("=== ClassWatt AI Ready ===");
+}
+
+void loop() {
+  if (!mqtt.connected()) connectMQTT();
+  mqtt.loop();
+
+  radar.read();
+  bool moving    = radar.movingTargetDetected();
+  bool stationary = radar.stationaryTargetDetected();
+  occupied = moving || stationary;
+
+  unsigned long now = millis();
+  if (now - lastPublish >= PUBLISH_INTERVAL_MS) {
+    lastPublish = now;
+
+    float voltage_V  = ina219.getBusVoltage_V();
+    float current_mA = ina219.getCurrent_mA();
+    float power_W    = ina219.getPower_mW() / 1000.0;
+
+    if (!wasteLatched) {
+      bool waste = (!occupied) && (current_mA > 5.0);
+      if (waste) {
+        wasteLatched = true;
+        digitalWrite(RELAY_PIN, HIGH); // HIGH = energized = NC opens = LED off
+        mqtt.publish(TOPIC_ALERT, "WASTE DETECTED");
+        Serial.println(">>> WASTE DETECTED — relay fired, load cut!");
+      } else {
+        digitalWrite(RELAY_PIN, LOW); // LOW = de-energized = NC closed = LED on
+        mqtt.publish(TOPIC_ALERT, "OK");
+      }
+    } else {
+      if (occupied) {
+        wasteLatched = false;
+        digitalWrite(RELAY_PIN, LOW); // restore power
+        mqtt.publish(TOPIC_ALERT, "OK");
+        Serial.println(">>> Occupied — power restored!");
+      } else {
+        digitalWrite(RELAY_PIN, HIGH); // keep load cut
+        mqtt.publish(TOPIC_ALERT, "WASTE DETECTED");
+        Serial.println(">>> WASTE LATCHED — waiting for occupancy...");
+      }
+    }
+
+    char buf[16];
+    dtostrf(power_W, 6, 4, buf);
+    mqtt.publish(TOPIC_POWER, buf);
+    dtostrf(current_mA, 6, 2, buf);
+    mqtt.publish(TOPIC_CURRENT, buf);
+    mqtt.publish(TOPIC_OCCUPANCY, occupied ? "true" : "false");
+
+    Serial.print("Voltage:     "); Serial.print(voltage_V);   Serial.println(" V");
+    Serial.print("Current:     "); Serial.print(current_mA);  Serial.println(" mA");
+    Serial.print("Moving:      "); Serial.println(moving      ? "YES" : "NO");
+    Serial.print("Stationary:  "); Serial.println(stationary  ? "YES" : "NO");
+    Serial.print("Occupied:    "); Serial.println(occupied     ? "YES" : "NO");
+    Serial.print("Latched:     "); Serial.println(wasteLatched ? "YES" : "NO");
+    Serial.print("GPIO7:       "); Serial.println(digitalRead(RELAY_PIN));
+    Serial.println("---");
+  }
+}
