@@ -1,0 +1,52 @@
+// Fire door alert demo: BOOT button stands in for the latch
+// Button held = latched. Button released = unlatched.
+
+const int BUTTON = 0;                       // use 9 on an ESP32-C3
+const int LED = 2;                          // often 8 on an ESP32-C3
+const bool LED_ON = HIGH;                   // use LOW if the LED works backward
+const unsigned long ALERT_AFTER = 15000;    // 15 seconds for the demo
+
+bool latched = false, lastReading = false, armed = false, alerting = false;
+unsigned long changedAt = 0, unlatchedAt = 0;
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BUTTON, INPUT_PULLUP);
+  pinMode(LED, OUTPUT);
+  digitalWrite(LED, !LED_ON);
+  delay(1500);
+  Serial.println("Ready. Hold BOOT to latch the door.");
+}
+
+void loop() {
+  unsigned long now = millis();
+  bool reading = digitalRead(BUTTON) == LOW;
+
+  // Ignore the tiny bounces when the button is pressed or released
+  if (reading != lastReading) { lastReading = reading; changedAt = now; }
+
+  if (now - changedAt > 50 && reading != latched) {
+    latched = reading;
+    Serial.print(now / 1000.0, 1);
+    if (latched) {
+      Serial.println(alerting ? " s  LATCHED, alert cleared" : " s  LATCHED, no alert");
+      armed = true;
+      alerting = false;
+    } else {
+      Serial.println(" s  UNLATCHED, timer started");
+      unlatchedAt = now;
+    }
+  }
+
+  if (armed && !latched && !alerting && now - unlatchedAt >= ALERT_AFTER) {
+    alerting = true;
+    Serial.print(now / 1000.0, 1);
+    Serial.println(" s  ALERT: check the door");
+  }
+
+  // LED: off = fine, slow blink = waiting, fast blink = alert
+  bool lit = false;
+  if (alerting) lit = (now / 125) % 2;
+  else if (armed && !latched) lit = (now / 1000) % 2;
+  digitalWrite(LED, lit ? LED_ON : !LED_ON);
+}
