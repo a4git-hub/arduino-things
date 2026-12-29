@@ -1,0 +1,144 @@
+#include <Wire.h>
+#include <Adafruit_INA219.h>
+#include <ld2410.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+// ============================================
+// FILL THESE IN WITH YOUR OWN DETAILS
+// ============================================
+const char* WIFI_SSID     = "HomeNetBase";
+const char* WIFI_PASSWORD = "Hom35@f3@123";
+const char* MQTT_BROKER   = "broker.hivemq.com";
+const int   MQTT_PORT     = 1883;
+// ============================================
+
+// Pins
+#define SDA_PIN    3
+#define SCL_PIN    4
+#define LD2410_RX  5
+#define LD2410_TX  6
+#define RELAY_PIN  7
+
+// MQTT topics
+const char* TOPIC_POWER     = "classwatt/power";
+const char* TOPIC_CURRENT   = "classwatt/current";
+const char* TOPIC_OCCUPANCY = "classwatt/occupancy";
+const char* TOPIC_ALERT     = "classwatt/alert";
+
+// Waste threshold — kept low for DC LED demo
+// Change to 20.0 when using real AC loads
+#define WASTE_THRESHOLD_W 0.05
+
+#define PUBLISH_INTERVAL_MS 3000
+
+Adafruit_INA219 ina219;
+ld2410 radar;
+WiFiClient espClient;
+PubSubClient mqtt(espClient);
+
+bool occupied = false;
+unsigned long lastPublish = 0;
+
+void connectWiFi() {
+  Serial.print("Connecting to WiFi");
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected! IP: " + WiFi.localIP().toString());
+}
+
+void connectMQTT() {
+  while (!mqtt.connected()) {
+    Serial.print("Connecting to MQTT...");
+    String clientId = "ClassWattAI-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+    if (mqtt.connect(clientId.c_str())) {
+      Serial.println("connected!");
+    } else {
+      Serial.print("failed (rc=");
+      Serial.print(mqtt.state());
+      Serial.println("). Retrying in 5s...");
+      delay(5000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\n=== ClassWatt AI Starting ===");
+
+  // Relay — HIGH = off = NC contact closed = load ON
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW);
+
+  // INA219
+  Wire.begin(SDA_PIN, SCL_PIN);
+  if (!ina219.begin()) {
+    Serial.println("ERROR: INA219 not found! Check wiring.");
+    while (1) delay(10);
+  }
+  Serial.println("INA219 OK");
+
+  // LD2410
+  Serial1.begin(256000, SERIAL_8N1, LD2410_RX, LD2410_TX);
+  if (radar.begin(Serial1, false)) {
+    Serial.println("LD2410 OK");
+  } else {
+    Serial.println("WARNING: LD2410 not responding — check wiring");
+  }
+
+  connectWiFi();
+  mqtt.setServer(MQTT_BROKER, MQTT_PORT);
+  connectMQTT();
+
+  Serial.println("=== ClassWatt AI Ready ===");
+}
+
+void loop() {
+  if (!mqtt.connected()) connectMQTT();
+  mqtt.loop();
+
+  // Continuously read radar
+  radar.read();
+  occupied = radar.presenceDetected();
+
+  unsigned long now = millis();
+  if (now - lastPublish >= PUBLISH_INTERVAL_MS) {
+    lastPublish = now;
+
+    // Read INA219
+    float voltage_V  = ina219.getBusVoltage_V();
+    float current_mA = ina219.getCurrent_mA();
+    float power_W    = ina219.getPower_mW() / 1000.0;
+
+    // Waste detection
+    bool waste = (!occupied) && (current_mA > 5.0);
+
+    if (waste) {
+  digitalWrite(RELAY_PIN, HIGH); // energize = NC opens = load cut
+} else {
+  digitalWrite(RELAY_PIN, LOW);  // de-energize = NC closed = load on
+}
+
+    // Publish readings
+    char buf[16];
+    dtostrf(power_W, 6, 4, buf);
+    mqtt.publish(TOPIC_POWER, buf);
+
+    dtostrf(current_mA, 6, 2, buf);
+    mqtt.publish(TOPIC_CURRENT, buf);
+
+    mqtt.publish(TOPIC_OCCUPANCY, occupied ? "true" : "false");
+
+    // Serial monitor output
+    Serial.print("Voltage:  "); Serial.print(voltage_V);  Serial.println(" V");
+    Serial.print("Current:  "); Serial.print(current_mA); Serial.println(" mA");
+    Serial.print("Power:    "); Serial.print(power_W);    Serial.println(" W");
+    Serial.print("Occupied: "); Serial.println(occupied ? "YES" : "NO");
+    Serial.print("Waste:    "); Serial.println(waste ? "YES" : "NO");
+    Serial.println("---");
+  }
+}
